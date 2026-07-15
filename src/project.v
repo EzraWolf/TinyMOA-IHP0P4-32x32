@@ -1,137 +1,125 @@
-/*
- * Copyright (c) 2026 Ezra Wolf
- * SPDX-License-Identifier: Apache-2.0
- *
- * TinyMOA top level for TinyTapeout IHP0P4 experimental tapeout.
- * 4x4 grid of 8x8 DCIM cores = 32x32 array.
- *
- * Pin mapping:
- *   ui_in[7:0]   data_in (weights or activations)
- *   uo_out[7:0]  result (column sum of four row-cores)
- *
- *   uio[0]       IN   wen
- *   uio[1]       IN   execute
- *   uio[2]       IN   read_next
- *   uio[3]       IN   acc_clear
- *   uio[4]       OUT  col_sel[0]
- *   uio[5]       OUT  col_sel[1]
- *   uio[6]       OUT  col_sel[2]
- *   uio[7]       OUT  done
- *   uio_oe       8'b11110000
- *
- * Data ordering (FPGA sends):
- *   Weight load: for each row (0-31), send 4 bytes (one per core column)
- *     row0_c0, row0_c1, row0_c2, row0_c3, row1_c0, row1_c1, ...
- *     (128 wen pulses total)
- *     wen_cnt[1:0] = core column, wen_cnt[4:2] = row within core,
- *     wen_cnt[6:5] = core row
- *   Execute: 4 pulses per bit-plane (one per core row)
- *     act_r0, act_r1, act_r2, act_r3
- *     exec_cnt[1:0] selects core row
- *   Readout: 32 read_next pulses
- *     columns 0-7 (core col 0), 8-15 (core col 1),
- *     16-23 (core col 2), 24-31 (core col 3)
- *     each result = sum of all 4 row-cores for that core column
- */
-
 `default_nettype none
 `timescale 1ns / 1ps
 
+// `define USE_SA
+
 module tt_um_tinymoa_ihp0p4_32x32 (
+    input  wire       clk,
+    input  wire       rst_n,
+    input  wire       ena,
+
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
     input  wire [7:0] uio_in,
     output wire [7:0] uio_out,
-    output wire [7:0] uio_oe,
-    input  wire       ena,
-    input  wire       clk,
-    input  wire       rst_n
+    output wire [7:0] uio_oe
 );
-    localparam DIM  = 8;
-    localparam ACC  = 6;
-    localparam GRID = 4;
+    localparam CORE_N = 4;
+    localparam DCIM_N = 8;
+    localparam SA_N = 8;
+    localparam WIDTH = 8;
+`ifdef USE_SA
+    localparam WIDTH_RESULT = $clog2(SA_N * ((1 << WIDTH) - 1) * ((1 << WIDTH) - 1) + 1);
+`else
+    localparam WIDTH_RESULT = $clog2(DCIM_N * WIDTH + 1);
+`endif
 
-    // Weight load counter: 128 pulses total
-    // [1:0] = core column, [4:2] = row within core, [6:5] = core row
-    reg [6:0] wen_cnt;
+    reg [9:0] wr_ct;
+    reg [4:0] exec_ct;
+    reg [6:0] rd_ct;
+
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n)
-            wen_cnt <= 0;
-        else if (uio_in[0])
-            wen_cnt <= wen_cnt + 1;
+        if (!rst_n) begin
+            wr_ct <= 0;
+            exec_ct <= 0;
+            rd_ct <= 0;
+        end else begin
+            if (uio_in[0])
+                wr_ct <= wr_ct + 1'b1;
+
+            if (uio_in[3]) begin
+                exec_ct <= 0;
+                rd_ct <= 0;
+            end else begin
+                if (uio_in[1])
+                    exec_ct <= exec_ct + 1'b1;
+                if (uio_in[2])
+                    rd_ct <= rd_ct + 1'b1;
+            end
+        end
     end
 
-    wire [1:0] wen_core_col = wen_cnt[1:0];
-    wire [1:0] wen_core_row = wen_cnt[6:5];
+    wire [1:0] write_core_col = wr_ct[4:3];
+    wire [1:0] write_core_row = wr_ct[9:8];
+    wire [1:0] execute_core_row = exec_ct[4:3];
+`ifdef USE_SA
+    wire [4:0] read_column = rd_ct / 3;
+    wire [1:0] read_byte = rd_ct % 3;
+`else
+    wire [4:0] read_column = rd_ct[5:1];
+    wire [1:0] read_byte = rd_ct[0];
+`endif
+    wire [1:0] read_core_col = read_column[4:3];
+    wire [2:0] read_col_sel = read_column[2:0];
 
-    // Execute counter: cycles through 4 core rows per bit-plane
-    reg [1:0] exec_cnt;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n)
-            exec_cnt <= 0;
-        else if (uio_in[3])
-            exec_cnt <= 0;
-        else if (uio_in[1])
-            exec_cnt <= exec_cnt + 1;
-    end
+    wire [WIDTH_RESULT-1:0] core_result [0:CORE_N-1][0:CORE_N-1];
+    wire core_done [0:CORE_N-1][0:CORE_N-1];
 
-    // Readout counter: 32 columns
-    // [4:3] = core column, [2:0] = column within core
-    reg [4:0] read_cnt;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n)
-            read_cnt <= 0;
-        else if (uio_in[3])
-            read_cnt <= 0;
-        else if (uio_in[2])
-            read_cnt <= read_cnt + 1;
-    end
-
-    wire [1:0] read_core_col = read_cnt[4:3];
-    wire [2:0] read_col_sel  = read_cnt[2:0];
-
-    // Per-core signals
-    wire [ACC-1:0] result [0:GRID-1][0:GRID-1]; // result[row][col]
-    wire           done   [0:GRID-1][0:GRID-1];
-
-    // 4x4 Core instantiation
-    genvar r, c;
+    genvar row;
+    genvar col;
     generate
-        for (r = 0; r < GRID; r = r + 1) begin : gen_row
-            for (c = 0; c < GRID; c = c + 1) begin : gen_col
+        for (row = 0; row < CORE_N; row = row + 1) begin : gen_row
+            for (col = 0; col < CORE_N; col = col + 1) begin : gen_col
+                wire core_wen = uio_in[0]
+                    && write_core_row == row
+                    && write_core_col == col;
+                wire core_execute = uio_in[1] && execute_core_row == row;
 
-                wire core_wen  = uio_in[0] & (wen_core_col == c[1:0]) & (wen_core_row == r[1:0]);
-                wire core_exec = uio_in[1] & (exec_cnt == r[1:0]);
-                wire core_acc_clear = uio_in[3];
-
-                tinymoa_dcim #(.ARRAY_DIM(DIM), .ACC_WIDTH(ACC)) u_dcim (
-                    .clk       (clk),
-                    .nrst      (rst_n),
-                    .data_in   (ui_in),
-                    .wen       (core_wen),
-                    .execute   (core_exec),
-                    .acc_clear (core_acc_clear),
-                    .col_sel   (read_col_sel),
-                    .result    (result[r][c]),
-                    .dbg_done  (done[r][c])
+`ifdef USE_SA
+                tinymoa_sa #(
+                    .SA_N         (SA_N),
+                    .WIDTH        (WIDTH),
+                    .WIDTH_RESULT (WIDTH_RESULT)
+                ) core (
+`else
+                tinymoa_dcim #(
+                    .DCIM_N       (DCIM_N),
+                    .WIDTH        (WIDTH),
+                    .WIDTH_RESULT (WIDTH_RESULT)
+                ) core (
+`endif
+                    .i_clk       (clk),
+                    .i_nrst      (rst_n),
+                    .i_data      (ui_in),
+                    .i_wen       (core_wen),
+                    .i_execute   (core_execute),
+                    .i_acc_clear (uio_in[3]),
+                    .i_col_sel   (read_col_sel),
+                    .o_result    (core_result[row][col]),
+                    .o_done      (core_done[row][col])
                 );
             end
         end
     endgenerate
 
-    // Result: sum of all 4 row-cores for the selected core column
-    wire [ACC:0]   sum01   = {1'b0, result[0][read_core_col]} + {1'b0, result[1][read_core_col]};
-    wire [ACC:0]   sum23   = {1'b0, result[2][read_core_col]} + {1'b0, result[3][read_core_col]};
-    wire [ACC+1:0] col_sum = {1'b0, sum01} + {1'b0, sum23};
+    wire [WIDTH_RESULT:0] sum_01 =
+        core_result[0][read_core_col] + core_result[1][read_core_col];
+    wire [WIDTH_RESULT:0] sum_23 =
+        core_result[2][read_core_col] + core_result[3][read_core_col];
+    wire [WIDTH_RESULT+1:0] column_sum = sum_01 + sum_23;
 
-    assign uo_out  = col_sum[7:0];
-    wire any_done = done[0][0] | done[0][1] | done[0][2] | done[0][3]
-                  | done[1][0] | done[1][1] | done[1][2] | done[1][3]
-                  | done[2][0] | done[2][1] | done[2][2] | done[2][3]
-                  | done[3][0] | done[3][1] | done[3][2] | done[3][3];
+    wire [23:0] padded_sum = column_sum;
+    assign uo_out = read_byte == 0 ? padded_sum[7:0]
+                  : read_byte == 1 ? padded_sum[15:8]
+                  : padded_sum[23:16];
+
+    wire any_done = core_done[0][0] | core_done[0][1] | core_done[0][2] | core_done[0][3]
+                  | core_done[1][0] | core_done[1][1] | core_done[1][2] | core_done[1][3]
+                  | core_done[2][0] | core_done[2][1] | core_done[2][2] | core_done[2][3]
+                  | core_done[3][0] | core_done[3][1] | core_done[3][2] | core_done[3][3];
+
     assign uio_out = {any_done, read_col_sel, 4'b0};
-    assign uio_oe  = 8'b11110000;
+    assign uio_oe = 8'b11110000;
 
     wire _unused = ena;
-
 endmodule

@@ -1,93 +1,108 @@
-/*
- * Copyright (c) 2026 Ezra Wolf
- * SPDX-License-Identifier: Apache-2.0
- *
- * TinyMOA 8x8 DCIM Core with stateless datapath
- *
- * Building block for larger arrays (16x16 = 2x2, 32x32 = 4x4).
- * No FSM. External controller (FPGA/wrapper) sequences all operations.
- *
- * Weight loading transposes row-major input into column registers:
- *   weight_reg[col][row] = data_in[col] when wen pulses for that row.
- *
- * Uses tinymoa_compressor_8 (DCIM-S by default via define).
- *
- * Reference: ISSCC 2022, Wang et al.
- * "DIMC: 2219TOPS/W 2569F2/b Digital In-Memory Computing Macro
- *  in 28nm Based on Approximate Arithmetic Hardware"
- */
-
 `default_nettype none
 `timescale 1ns / 1ps
 
 module tinymoa_dcim #(
-    parameter ARRAY_DIM = 8,
-    parameter ACC_WIDTH = 6
+    parameter DCIM_N = 8,
+    parameter WIDTH = 8,
+    parameter WIDTH_RESULT = $clog2(DCIM_N * WIDTH + 1)
 )(
-    input clk,
-    input nrst,
-
-    input [ARRAY_DIM-1:0]  data_in,
-    input                  wen,
-    input                  execute,
-    input                  acc_clear,
-
-    input  [$clog2(ARRAY_DIM)-1:0] col_sel,
-    output [ACC_WIDTH-1:0]         result,
-    output reg                     dbg_done
+    input  wire                          i_clk,
+    input  wire                          i_nrst,
+    input  wire [WIDTH-1:0]              i_data,
+    input  wire                          i_wen,
+    input  wire                          i_execute,
+    input  wire                          i_acc_clear,
+    input  wire [$clog2(DCIM_N)-1:0]     i_col_sel,
+    output wire [WIDTH_RESULT-1:0]       o_result,
+    output reg                           o_done
 );
-    reg [ARRAY_DIM-1:0] weight_reg [0:ARRAY_DIM-1]; // 2D array of column vectors
-    reg [ACC_WIDTH-1:0] shift_acc [0:ARRAY_DIM-1];  // Shift-acc (one/column)
-    reg [$clog2(ARRAY_DIM)-1:0] row_cnt;            // Weight transpose row counter
+    reg [WIDTH-1:0] weights [0:DCIM_N-1][0:DCIM_N-1];
+    reg [WIDTH-1:0] activations [0:DCIM_N-1];
+    reg [WIDTH_RESULT-1:0] results [0:DCIM_N-1];
+    reg [$clog2(DCIM_N)-1:0] write_row;
+    reg [$clog2(DCIM_N)-1:0] write_col;
+    reg [$clog2(DCIM_N)-1:0] activation_row;
 
-    // XNOR + compressor (one/column)
-    wire [3:0] comp_out [0:ARRAY_DIM-1];
-    wire [4:0] popcount [0:ARRAY_DIM-1];
+    wire [WIDTH-1:0] activation_word [0:DCIM_N-1];
+    wire [3:0] popcount [0:DCIM_N-1][0:WIDTH-1];
+    wire [WIDTH_RESULT-1:0] bit_sum [0:DCIM_N-1][0:WIDTH];
 
-    genvar col;
+    genvar row;
     generate
-        for (col = 0; col < ARRAY_DIM; col = col + 1) begin : gen_col
-            wire [ARRAY_DIM-1:0] xnor_bits = ~(weight_reg[col] ^ data_in);
-
-            tinymoa_compressor_8 comp (
-                .in  (xnor_bits),
-                .out (comp_out[col])
-            );
-
-            assign popcount[col] = {1'b0, comp_out[col]};
+        for (row = 0; row < DCIM_N; row = row + 1) begin : gen_activation
+            assign activation_word[row] =
+                (i_execute && activation_row == row) ? i_data : activations[row];
         end
     endgenerate
 
-    assign result = shift_acc[col_sel];
+    genvar col;
+    genvar bit_index;
+    genvar xnor_row;
+    generate
+        for (col = 0; col < DCIM_N; col = col + 1) begin : gen_col
+            assign bit_sum[col][0] = {WIDTH_RESULT{1'b0}};
+            for (bit_index = 0; bit_index < WIDTH; bit_index = bit_index + 1) begin : gen_bit
+                wire [DCIM_N-1:0] xnor_data;
+                for (xnor_row = 0; xnor_row < DCIM_N; xnor_row = xnor_row + 1) begin : gen_xnor
+                    assign xnor_data[xnor_row] =
+                        ~(weights[xnor_row][col][bit_index] ^ activation_word[xnor_row][bit_index]);
+                end
+
+                tinymoa_compressor_8 compressor (
+                    .i_data (xnor_data),
+                    .o_data (popcount[col][bit_index])
+                );
+
+                assign bit_sum[col][bit_index + 1] =
+                    bit_sum[col][bit_index] + popcount[col][bit_index];
+            end
+        end
+    endgenerate
+
+    assign o_result = results[i_col_sel];
 
     integer i;
-    always @(posedge clk or negedge nrst) begin
-        if (!nrst) begin
-            row_cnt   <= 0;
-            dbg_done  <= 1'b0;
-            for (i = 0; i < ARRAY_DIM; i = i + 1) begin
-                weight_reg[i] <= 0;
-                shift_acc[i]  <= 0;
+    integer j;
+    always @(posedge i_clk or negedge i_nrst) begin
+        if (!i_nrst) begin
+            write_row <= 0;
+            write_col <= 0;
+            activation_row <= 0;
+            o_done <= 0;
+            for (i = 0; i < DCIM_N; i = i + 1) begin
+                activations[i] <= 0;
+                results[i] <= 0;
+                for (j = 0; j < DCIM_N; j = j + 1)
+                    weights[i][j] <= 0;
             end
         end else begin
-            dbg_done <= 1'b0;
+            o_done <= 0;
 
-            if (wen) begin
-                // Transpose: distribute data_in bits across column registers
-                for (i = 0; i < ARRAY_DIM; i = i + 1)
-                    weight_reg[i][row_cnt] <= data_in[i];
-                row_cnt <= row_cnt + 1;
+            if (i_wen) begin
+                weights[write_row][write_col] <= i_data;
+                if (write_col == DCIM_N - 1) begin
+                    write_col <= 0;
+                    write_row <= write_row + 1'b1;
+                end else begin
+                    write_col <= write_col + 1'b1;
+                end
             end
 
-            if (acc_clear) begin
-                for (i = 0; i < ARRAY_DIM; i = i + 1)
-                    shift_acc[i] <= 0;
-            end else if (execute) begin
-                for (i = 0; i < ARRAY_DIM; i = i + 1)
-                    shift_acc[i] <= (shift_acc[i] << 1) + {{(ACC_WIDTH-5){1'b0}}, popcount[i]};
-                dbg_done <= 1'b1;
+            if (i_acc_clear) begin
+                activation_row <= 0;
+                for (i = 0; i < DCIM_N; i = i + 1)
+                    results[i] <= 0;
+            end else if (i_execute) begin
+                activations[activation_row] <= i_data;
+                if (activation_row == DCIM_N - 1) begin
+                    activation_row <= 0;
+                    for (i = 0; i < DCIM_N; i = i + 1)
+                        results[i] <= bit_sum[i][WIDTH];
+                    o_done <= 1;
+                end else begin
+                    activation_row <= activation_row + 1'b1;
+                end
             end
         end
     end
-
 endmodule
